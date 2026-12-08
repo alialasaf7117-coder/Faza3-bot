@@ -9,8 +9,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع_توكن_البوت_هنا")
 GROUP_CHAT_ID = -1005714532889
 
 # مركز النطاق الجغرافي (الحرم الجامعي وحي الجامعة - نجران) ونصف القطر بالمتر
-CENTER_LAT = 17.5760
-CENTER_LNG = 44.2280
+CENTER_LAT = 17.6458579
+CENTER_LNG = 44.5116894
 MAX_RADIUS_METERS = 3500
 
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
