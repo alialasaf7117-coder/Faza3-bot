@@ -104,11 +104,30 @@ def remove_keyboard():
     return {"remove_keyboard": True}
 
 
+def campus_area_keyboard():
+    return {
+        "keyboard": [
+            [{"text": "داخل الحرم الجامعي"}],
+            [{"text": "خارج الحرم الجامعي (حي الجامعة)"}],
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": True,
+    }
+
+
 def price_confirm_keyboard():
     return {
         "keyboard": [[{"text": f"تأكيد السعر ({FIXED_DELIVERY_FEE} ريال)"}]],
         "resize_keyboard": True,
         "one_time_keyboard": True,
+    }
+
+
+def courier_deliver_keyboard(order_id):
+    return {
+        "inline_keyboard": [
+            [{"text": "✔️ تم التسليم", "callback_data": f"deliver:{order_id}"}]
+        ]
     }
 
 
@@ -201,7 +220,7 @@ def handle_location_step(chat_id, message):
     if not location_link:
         send_message(
             chat_id,
-            "الرجاء إرسال موقعك أو رابط الموقع من قوقل ماب لاهنت.",
+            "الرجاء فتح الموقع وإرساله يدويًا (دبوس موقع أو رابط قوقل ماب) لاهنت.",
         )
         return
 
@@ -231,13 +250,13 @@ def build_group_order_text(order):
         confirmations_line = f"\nتأكيد المندوب: {c_mark} | تأكيد العميل: {u_mark}"
 
     status_line = f"\nالحالة: {order['status']}"
+    # لا يتم عرض الموقع أو رقم الجوال في رسالة المجموعة العامة حفاظًا على الخصوصية
     return (
         f"📦 طلب جديد #{order['id']}\n"
         f"━━━━━━━━━━━━━━\n"
+        f"المنطقة:\n{order['area']}\n\n"
         f"الطلبات والمحل:\n{order['items']}\n\n"
-        f"سعر التوصيل:\n{order['price']}\n\n"
-        f"الموقع:\n{order['location_link']}\n\n"
-        f"رقم التواصل:\n{order['phone']}"
+        f"سعر التوصيل:\n{order['price']}"
         f"{courier_line}"
         f"{confirmations_line}"
         f"{status_line}"
@@ -245,26 +264,25 @@ def build_group_order_text(order):
 
 
 def build_group_keyboard(order):
-    order_id = order["id"]
-    status = order["status"]
-
-    if status == "بانتظار مندوب":
+    if order["status"] == "بانتظار مندوب":
         return {
             "inline_keyboard": [
-                [{"text": "✅ قبول الطلب", "callback_data": f"accept:{order_id}"}]
+                [{"text": "✅ قبول الطلب", "callback_data": f"accept:{order['id']}"}]
             ]
         }
-
-    if status == "جاري التوصيل":
-        if not order.get("courier_delivered"):
-            return {
-                "inline_keyboard": [
-                    [{"text": "✔️ تم التسليم", "callback_data": f"deliver:{order_id}"}]
-                ]
-            }
-        return {"inline_keyboard": []}
-
     return {"inline_keyboard": []}
+
+
+def build_courier_private_text(order):
+    return (
+        f"📋 بيانات المستهلك للطلب #{order['id']}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"المنطقة: {order['area']}\n"
+        f"الطلبات والمحل: {order['items']}\n"
+        f"سعر التوصيل: {order['price']}\n"
+        f"رقم التواصل: {order['phone']}\n"
+        f"الموقع: {order['location_link']}"
+    )
 
 
 def sync_order_completion(order):
@@ -276,6 +294,11 @@ def sync_order_completion(order):
                 f"تم الاستلام لطلبك #{order['id']}، شكرًا لتعاملك معنا.",
                 reply_markup=main_menu_keyboard(),
             )
+            if order.get("courier_user_id"):
+                send_message(
+                    order["courier_user_id"],
+                    f"تم إتمام الطلب #{order['id']} وتأكيد الاستلام من الطرفين.",
+                )
 
     if order.get("group_message_id"):
         edit_message(
@@ -312,12 +335,14 @@ def finalize_order(chat_id, user, price_text):
         "id": order_id,
         "customer_chat_id": chat_id,
         "customer_name": customer_name,
+        "area": draft.get("area", ""),
         "items": draft.get("items", ""),
         "price": price_text,
         "location_link": draft.get("location_link", ""),
         "phone": draft.get("phone", ""),
         "status": "بانتظار مندوب",
         "courier_name": None,
+        "courier_user_id": None,
         "courier_delivered": False,
         "customer_received": False,
         "group_message_id": None,
@@ -370,8 +395,29 @@ def handle_message(message):
             send_message(chat_id, "حياك الله اكتب لنا طلباتك لاهنت مع ذكر اسم المحل")
             return
         USER_DRAFTS.setdefault(chat_id, {})["items"] = text
+        USER_STATES[chat_id] = "WAITING_AREA"
+        send_message(
+            chat_id,
+            "هل الطلب داخل الحرم الجامعي أو خارج الحرم الجامعي (حي الجامعة)؟",
+            reply_markup=campus_area_keyboard(),
+        )
+        return
+
+    if state == "WAITING_AREA":
+        if text not in ("داخل الحرم الجامعي", "خارج الحرم الجامعي (حي الجامعة)"):
+            send_message(
+                chat_id,
+                "اختر من الأزرار: داخل الحرم الجامعي أو خارج الحرم الجامعي (حي الجامعة)",
+                reply_markup=campus_area_keyboard(),
+            )
+            return
+        USER_DRAFTS.setdefault(chat_id, {})["area"] = text
         USER_STATES[chat_id] = "WAITING_LOCATION"
-        send_message(chat_id, "تم ارسل موقعك لاهنت")
+        send_message(
+            chat_id,
+            "افتح موقعك وأرسله يدويًا هنا (دبوس موقع أو رابط قوقل ماب) لاهنت",
+            reply_markup=remove_keyboard(),
+        )
         return
 
     if state == "WAITING_LOCATION":
@@ -448,8 +494,10 @@ def handle_callback(callback):
             answer_callback(cb_id, "تم قبول هذا الطلب مسبقًا", show_alert=True)
             return
 
+        courier_id = from_user.get("id")
         order["status"] = "جاري التوصيل"
         order["courier_name"] = courier_name
+        order["courier_user_id"] = courier_id
 
         edit_message(
             group_chat_id,
@@ -457,12 +505,26 @@ def handle_callback(callback):
             build_group_order_text(order),
             reply_markup=build_group_keyboard(order),
         )
+
+        # إرسال بيانات المستهلك وزر "تم التسليم" في خاص المندوب
+        if courier_id:
+            sent_dm = send_message(
+                courier_id,
+                build_courier_private_text(order),
+                reply_markup=courier_deliver_keyboard(order_id),
+            )
+            if not sent_dm.get("ok"):
+                send_message(
+                    group_chat_id,
+                    f"⚠️ {courier_name} لطفًا ابدأ محادثة خاصة مع البوت أولًا ليصلك رقم العميل وموقعه وزر التسليم.",
+                )
+
         send_message(
             order["customer_chat_id"],
             f"تم قبول طلبك #{order_id} بواسطة المندوب {courier_name} وجاري التوصيل.\nعند وصول الطلب، أرسل (تم الاستلام) أو اضغط الزر أدناه:",
             reply_markup=customer_receive_keyboard(order_id),
         )
-        answer_callback(cb_id, "تم قبول الطلب")
+        answer_callback(cb_id, "تم قبول الطلب وتم إرسال بيانات المستهلك لك في الخاص")
         return
 
     if action == "deliver":
@@ -474,7 +536,7 @@ def handle_callback(callback):
         sync_order_completion(order)
 
         if order["status"] == "تم الاستلام":
-            answer_callback(cb_id, "تم اعتماد حالة: تم الاستلام")
+            answer_callback(cb_id, "تم تأكيد التسليم واكتمال الطلب")
         else:
             answer_callback(
                 cb_id,
