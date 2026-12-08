@@ -1,329 +1,529 @@
 import math
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import quote
 import requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع_توكن_البوت_هنا")
-GROUP_CHAT_ID = -1005714532889
+GROUP_CHAT_ID = int(os.environ.get("GROUP_CHAT_ID", "-1005714532889"))
+PORT = int(os.environ.get("PORT", "10000"))
 
-# مركز النطاق الجغرافي (الحرم الجامعي وحي الجامعة - نجران) ونصف القطر بالمتر
+# مركز النطاق الجغرافي ونصف القطر بالمتر (10 كم = 10000 م)
 CENTER_LAT = 17.6458579
 CENTER_LNG = 44.5116894
-MAX_RADIUS_METERS = 3500
+MAX_RADIUS_METERS = 10000
+
+# تفعيل فحص النطاق الجغرافي
+ENFORCE_RADIUS = True
+
+# سعر التوصيل الثابت بالريال
+FIXED_DELIVERY_FEE = 10
 
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+# حالات المستخدمين والطلبات
 USER_STATES = {}
 USER_DRAFTS = {}
 ORDERS = {}
+ORDER_COUNTER = 100
 
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Faza3 bot is running")
+        self.wfile.write(b"OK")
 
     def log_message(self, format, *args):
         return
 
 
 def start_health_server():
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    server.serve_forever()
+    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
 def tg_request(method, payload):
-    url = f"{API_URL}/{method}"
-    resp = requests.post(url, json=payload, timeout=20)
     try:
-        return resp.json()
-    except Exception:
-        return {}
+        resp = requests.post(f"{API_URL}/{method}", json=payload, timeout=20)
+        data = resp.json()
+        if not data.get("ok"):
+            print(f"[TG ERROR] {method}: {data}")
+        return data
+    except Exception as e:
+        print(f"[REQUEST ERROR] {method}: {e}")
+        return {"ok": False}
 
 
-def send_msg(chat_id, text, reply_markup=None):
+def haversine_meters(lat1, lon1, lat2, lon2):
+    r = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def normalize_digits(text):
+    arabic_map = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+    return text.translate(arabic_map).strip()
+
+
+def is_valid_phone(phone_text):
+    cleaned = re.sub(r"[\s\-\+\(\)]", "", normalize_digits(phone_text))
+    return cleaned.isdigit() and 7 <= len(cleaned) <= 15
+
+
+def extract_coords_from_text(text):
+    match = re.search(r"(-?\d{1,2}\.\d+)\s*[,/@?=&+]\s*(-?\d{1,3}\.\d+)", text)
+    if match:
+        lat = float(match.group(1))
+        lng = float(match.group(2))
+        if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0:
+            return lat, lng
+    return None
+
+
+def main_menu_keyboard():
+    return {
+        "keyboard": [[{"text": "طلب جديد"}]],
+        "resize_keyboard": True,
+    }
+
+
+def remove_keyboard():
+    return {"remove_keyboard": True}
+
+
+def price_confirm_keyboard():
+    return {
+        "keyboard": [[{"text": f"تأكيد السعر ({FIXED_DELIVERY_FEE} ريال)"}]],
+        "resize_keyboard": True,
+        "one_time_keyboard": True,
+    }
+
+
+def customer_receive_keyboard(order_id):
+    return {
+        "inline_keyboard": [
+            [{"text": "✔️ تم الاستلام", "callback_data": f"cust_recv:{order_id}"}]
+        ]
+    }
+
+
+def send_message(chat_id, text, reply_markup=None, parse_mode=None):
     payload = {
         "chat_id": chat_id,
         "text": text,
-        "parse_mode": "Markdown",
+        "disable_web_page_preview": True,
     }
-    if reply_markup:
+    if reply_markup is not None:
         payload["reply_markup"] = reply_markup
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     return tg_request("sendMessage", payload)
 
 
-def edit_msg(chat_id, message_id, text, reply_markup=None):
+def edit_message(chat_id, message_id, text, reply_markup=None):
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
         "text": text,
-        "parse_mode": "Markdown",
+        "disable_web_page_preview": True,
     }
-    if reply_markup:
+    if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     return tg_request("editMessageText", payload)
 
 
-def answer_cb(cb_id, text, show_alert=False):
+def answer_callback(callback_id, text="", show_alert=False):
     return tg_request(
         "answerCallbackQuery",
         {
-            "callback_query_id": cb_id,
+            "callback_query_id": callback_id,
             "text": text,
             "show_alert": show_alert,
         },
     )
 
 
-def distance_meters(lat1, lon1, lat2, lon2):
-    r = 6371000.0
-    p1 = math.radians(lat1)
-    p2 = math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+def handle_start(chat_id):
+    USER_STATES[chat_id] = "IDLE"
+    USER_DRAFTS.pop(chat_id, None)
+    send_message(
+        chat_id,
+        "حياك الله في بوت فزّاع 👋\nاضغط على (طلب جديد) للبدء.",
+        reply_markup=main_menu_keyboard(),
+    )
 
 
-def handle_message(msg):
-    chat_id = msg["chat"]["id"]
-    if chat_id == GROUP_CHAT_ID:
+def start_new_order(chat_id):
+    USER_STATES[chat_id] = "WAITING_ITEMS"
+    USER_DRAFTS[chat_id] = {}
+    send_message(
+        chat_id,
+        "حياك الله اكتب لنا طلباتك لاهنت مع ذكر اسم المحل",
+        reply_markup=remove_keyboard(),
+    )
+
+
+def handle_location_step(chat_id, message):
+    loc = message.get("location")
+    text = (message.get("text") or "").strip()
+
+    location_link = None
+    coords = None
+
+    if loc and "latitude" in loc and "longitude" in loc:
+        lat = float(loc["latitude"])
+        lng = float(loc["longitude"])
+        coords = (lat, lng)
+        location_link = f"https://www.google.com/maps?q={lat},{lng}"
+    elif text:
+        url_match = re.search(r"(https?://\S+)", text)
+        coords = extract_coords_from_text(text)
+        if url_match:
+            location_link = url_match.group(1)
+        elif coords:
+            location_link = f"https://www.google.com/maps?q={coords[0]},{coords[1]}"
+        else:
+            location_link = f"https://www.google.com/maps/search/?api=1&query={quote(text)}"
+
+    if not location_link:
+        send_message(
+            chat_id,
+            "الرجاء إرسال موقعك أو رابط الموقع من قوقل ماب لاهنت.",
+        )
         return
 
-    text = (msg.get("text") or "").strip()
-    state = USER_STATES.get(chat_id, "IDLE")
+    if ENFORCE_RADIUS and coords:
+        dist = haversine_meters(CENTER_LAT, CENTER_LNG, coords[0], coords[1])
+        if dist > MAX_RADIUS_METERS:
+            send_message(
+                chat_id,
+                f"عذرا انت خارج النطاق (المسافة التقريبية {int(dist)}م والحد المسموح {MAX_RADIUS_METERS}م).",
+            )
+            return
+
+    USER_DRAFTS.setdefault(chat_id, {})["location_link"] = location_link
+    USER_STATES[chat_id] = "WAITING_PHONE"
+    send_message(chat_id, "رقمك للتواصل", reply_markup=remove_keyboard())
+
+
+def build_group_order_text(order):
+    courier_line = ""
+    if order.get("courier_name"):
+        courier_line = f"\nالمندوب: {order['courier_name']}"
+
+    confirmations_line = ""
+    if order["status"] in ("جاري التوصيل", "تم الاستلام"):
+        c_mark = "✅" if order.get("courier_delivered") else "⏳"
+        u_mark = "✅" if order.get("customer_received") else "⏳"
+        confirmations_line = f"\nتأكيد المندوب: {c_mark} | تأكيد العميل: {u_mark}"
+
+    status_line = f"\nالحالة: {order['status']}"
+    return (
+        f"📦 طلب جديد #{order['id']}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"الطلبات والمحل:\n{order['items']}\n\n"
+        f"سعر التوصيل:\n{order['price']}\n\n"
+        f"الموقع:\n{order['location_link']}\n\n"
+        f"رقم التواصل:\n{order['phone']}"
+        f"{courier_line}"
+        f"{confirmations_line}"
+        f"{status_line}"
+    )
+
+
+def build_group_keyboard(order):
+    order_id = order["id"]
+    status = order["status"]
+
+    if status == "بانتظار مندوب":
+        return {
+            "inline_keyboard": [
+                [{"text": "✅ قبول الطلب", "callback_data": f"accept:{order_id}"}]
+            ]
+        }
+
+    if status == "جاري التوصيل":
+        if not order.get("courier_delivered"):
+            return {
+                "inline_keyboard": [
+                    [{"text": "✔️ تم التسليم", "callback_data": f"deliver:{order_id}"}]
+                ]
+            }
+        return {"inline_keyboard": []}
+
+    return {"inline_keyboard": []}
+
+
+def sync_order_completion(order):
+    if order.get("courier_delivered") and order.get("customer_received"):
+        if order["status"] != "تم الاستلام":
+            order["status"] = "تم الاستلام"
+            send_message(
+                order["customer_chat_id"],
+                f"تم الاستلام لطلبك #{order['id']}، شكرًا لتعاملك معنا.",
+                reply_markup=main_menu_keyboard(),
+            )
+
+    if order.get("group_message_id"):
+        edit_message(
+            GROUP_CHAT_ID,
+            order["group_message_id"],
+            build_group_order_text(order),
+            reply_markup=build_group_keyboard(order),
+        )
+
+
+def find_active_delivery_for_customer(chat_id):
+    for order in reversed(list(ORDERS.values())):
+        if (
+            order["customer_chat_id"] == chat_id
+            and order["status"] == "جاري التوصيل"
+            and not order.get("customer_received")
+        ):
+            return order
+    return None
+
+
+def finalize_order(chat_id, user, price_text):
+    global ORDER_COUNTER
     draft = USER_DRAFTS.get(chat_id, {})
 
-    if text in ["/start", "إلغاء", "/cancel"]:
-        USER_STATES[chat_id] = "IDLE"
-        USER_DRAFTS.pop(chat_id, None)
-        send_msg(
-            chat_id,
-            "يا هلا والله! معك *فزّاع*، موجود لخدمتك داخل *جامعة نجران* و*حي الجامعة*.\n"
-            "اضغط *📦 طلب جديد* لبدء طلبك.",
-            {"keyboard": [[{"text": "📦 طلب جديد"}]], "resize_keyboard": True},
-        )
-        return
+    ORDER_COUNTER += 1
+    order_id = str(ORDER_COUNTER)
 
-    if text in ["📦 طلب جديد", "طلب", "طلب جديد"]:
-        USER_STATES[chat_id] = "WAIT_ITEM"
-        USER_DRAFTS[chat_id] = {}
-        send_msg(
-            chat_id,
-            "أبشر يا الذيب! وش طلبك أو مشوارك بالضبط؟",
-            {"keyboard": [[{"text": "إلغاء"}]], "resize_keyboard": True},
-        )
-        return
+    customer_name = user.get("first_name") or "عميل"
+    if user.get("username"):
+        customer_name = f"{customer_name} (@{user['username']})"
 
-    if state == "WAIT_ITEM":
-        if not text:
-            send_msg(chat_id, "اكتب اسم الطلب أو المشوار نصيًا لاهنت.")
-            return
-        draft["item"] = text
-        USER_DRAFTS[chat_id] = draft
-        USER_STATES[chat_id] = "WAIT_ZONE"
-        send_msg(
-            chat_id,
-            f"تمام، سجلنا الطلب: *{draft['item']}*\nاختر النطاق المطلوب:",
-            {
-                "keyboard": [
-                    [{"text": "🏫 الحرم الجامعي"}, {"text": "🏘️ حي الجامعة"}],
-                    [{"text": "إلغاء"}],
-                ],
-                "resize_keyboard": True,
-            },
-        )
-        return
-
-    if state == "WAIT_ZONE":
-        if text not in ["🏫 الحرم الجامعي", "🏘️ حي الجامعة"]:
-            send_msg(chat_id, "اختر *🏫 الحرم الجامعي* أو *🏘️ حي الجامعة* من الأزرار.")
-            return
-        draft["zone"] = text.split(" ", 1)[1]
-        USER_DRAFTS[chat_id] = draft
-        USER_STATES[chat_id] = "WAIT_LOCATION"
-        send_msg(
-            chat_id,
-            "أرسل موقعك الحالي عبر زر *📍 إرسال موقعي الحالي* للتحقق من النطاق:",
-            {
-                "keyboard": [
-                    [{"text": "📍 إرسال موقعي الحالي", "request_location": True}],
-                    [{"text": "إلغاء"}],
-                ],
-                "resize_keyboard": True,
-            },
-        )
-        return
-
-    if state == "WAIT_LOCATION":
-        loc = msg.get("location")
-        if not loc:
-            send_msg(
-                chat_id,
-                "اضغط زر *📍 إرسال موقعي الحالي* بالأسفل لإرسال موقعك.",
-                {
-                    "keyboard": [
-                        [{"text": "📍 إرسال موقعي الحالي", "request_location": True}],
-                        [{"text": "إلغاء"}],
-                    ],
-                    "resize_keyboard": True,
-                },
-            )
-            return
-
-        lat = loc["latitude"]
-        lng = loc["longitude"]
-        if distance_meters(CENTER_LAT, CENTER_LNG, lat, lng) > MAX_RADIUS_METERS:
-            USER_STATES[chat_id] = "IDLE"
-            USER_DRAFTS.pop(chat_id, None)
-            send_msg(
-                chat_id,
-                "عذرًا، موقعك خارج النطاق المعتمد لخدمة *فزّاع* (الحرم الجامعي وحي الجامعة).",
-                {"keyboard": [[{"text": "📦 طلب جديد"}]], "resize_keyboard": True},
-            )
-            return
-
-        draft["lat"] = lat
-        draft["lng"] = lng
-        draft["location_url"] = f"https://maps.google.com/?q={lat},{lng}"
-        USER_DRAFTS[chat_id] = draft
-        USER_STATES[chat_id] = "WAIT_PHONE"
-        send_msg(
-            chat_id,
-            "تم التحقق من الموقع ✅\nأرسل رقم جوالك للتواصل أو اكتب *تخطي*:",
-            {"keyboard": [[{"text": "تخطي"}], [{"text": "إلغاء"}]], "resize_keyboard": True},
-        )
-        return
-
-    if state == "WAIT_PHONE":
-        draft["phone"] = "-" if (not text or text == "تخطي") else text
-        USER_STATES[chat_id] = "IDLE"
-        USER_DRAFTS.pop(chat_id, None)
-        dispatch_order(chat_id, draft)
-        return
-
-    send_msg(
-        chat_id,
-        "حياك الله! اضغط *📦 طلب جديد* لبدء طلبك مع *فزّاع*.",
-        {"keyboard": [[{"text": "📦 طلب جديد"}]], "resize_keyboard": True},
-    )
-
-
-def dispatch_order(customer_chat_id, draft):
-    order_id = f"FZ-{int(time.time()) % 1000000}"
-    group_res = send_msg(
-        GROUP_CHAT_ID,
-        f"🆕 *طلب جديد — فزّاع*\n━━━━━━━━━━━━━━\n"
-        f"• *رقم الطلب:* `{order_id}`\n"
-        f"• *الطلب:* {draft['item']}\n"
-        f"• *النطاق:* {draft['zone']}\n"
-        f"• *الحالة:* متاح للقبول 🟢",
-        {"inline_keyboard": [[{"text": "✅ قبول الطلب", "callback_data": f"ACCEPT:{order_id}"}]]},
-    )
-    group_msg_id = (group_res.get("result") or {}).get("message_id")
-    ORDERS[order_id] = {
-        "customer_chat_id": customer_chat_id,
-        "item": draft["item"],
-        "zone": draft["zone"],
-        "location_url": draft["location_url"],
-        "phone": draft["phone"],
-        "status": "NEW",
-        "driver_name": "",
-        "group_msg_id": group_msg_id,
+    order = {
+        "id": order_id,
+        "customer_chat_id": chat_id,
+        "customer_name": customer_name,
+        "items": draft.get("items", ""),
+        "price": price_text,
+        "location_link": draft.get("location_link", ""),
+        "phone": draft.get("phone", ""),
+        "status": "بانتظار مندوب",
+        "courier_name": None,
+        "courier_delivered": False,
+        "customer_received": False,
+        "group_message_id": None,
     }
-    send_msg(
-        customer_chat_id,
-        f"تم إرسال طلبك بنجاح ✅\n• *رقم الطلب:* `{order_id}`\n• *الطلب:* {draft['item']}\n• *النطاق:* {draft['zone']}",
-        {"keyboard": [[{"text": "📦 طلب جديد"}]], "resize_keyboard": True},
+
+    ORDERS[order_id] = order
+    USER_STATES[chat_id] = "IDLE"
+    USER_DRAFTS.pop(chat_id, None)
+
+    sent = tg_request(
+        "sendMessage",
+        {
+            "chat_id": GROUP_CHAT_ID,
+            "text": build_group_order_text(order),
+            "reply_markup": build_group_keyboard(order),
+            "disable_web_page_preview": False,
+        },
+    )
+
+    if sent.get("ok") and sent.get("result"):
+        order["group_message_id"] = sent["result"].get("message_id")
+
+    send_message(
+        chat_id,
+        f"تم تسجيل طلبك #{order_id}، بيتواصل معك المندوب .. شكرا لك",
+        reply_markup=main_menu_keyboard(),
     )
 
 
-def handle_callback(cb):
-    data = cb.get("data", "")
-    driver = cb.get("from", {})
-    driver_id = driver.get("id")
-    driver_name = " ".join(filter(None, [driver.get("first_name"), driver.get("last_name")])) or "موصل"
+def handle_message(message):
+    if message.get("chat", {}).get("type") != "private":
+        return
 
-    if data.startswith("ACCEPT:"):
-        order_id = data.split(":", 1)[1]
-        order = ORDERS.get(order_id)
-        if not order or order["status"] != "NEW":
-            answer_cb(cb["id"], "الطلب غير متاح أو تم قبوله مسبقًا.", True)
+    chat_id = message["chat"]["id"]
+    user = message.get("from", {})
+    text = (message.get("text") or "").strip()
+
+    if text == "/start":
+        handle_start(chat_id)
+        return
+
+    if text == "طلب جديد":
+        start_new_order(chat_id)
+        return
+
+    state = USER_STATES.get(chat_id, "IDLE")
+
+    if state == "WAITING_ITEMS":
+        if not text:
+            send_message(chat_id, "حياك الله اكتب لنا طلباتك لاهنت مع ذكر اسم المحل")
+            return
+        USER_DRAFTS.setdefault(chat_id, {})["items"] = text
+        USER_STATES[chat_id] = "WAITING_LOCATION"
+        send_message(chat_id, "تم ارسل موقعك لاهنت")
+        return
+
+    if state == "WAITING_LOCATION":
+        handle_location_step(chat_id, message)
+        return
+
+    if state == "WAITING_PHONE":
+        if not text or not is_valid_phone(text):
+            send_message(chat_id, "لطفًا أدخل رقم جوال صحيح للتواصل (بدون تخطي):")
+            return
+        USER_DRAFTS.setdefault(chat_id, {})["phone"] = normalize_digits(text)
+        USER_STATES[chat_id] = "WAITING_PRICE_CONFIRM"
+        send_message(
+            chat_id,
+            f"سعر التوصيل الثابت: {FIXED_DELIVERY_FEE} ريال\nاضغط على زر التأكيد لإرسال الطلب:",
+            reply_markup=price_confirm_keyboard(),
+        )
+        return
+
+    if state == "WAITING_PRICE_CONFIRM":
+        if text in (f"تأكيد السعر ({FIXED_DELIVERY_FEE} ريال)", "تأكيد", "موافق", "نعم"):
+            finalize_order(chat_id, user, f"{FIXED_DELIVERY_FEE} ريال")
+            return
+        send_message(
+            chat_id,
+            f"سعر التوصيل هو {FIXED_DELIVERY_FEE} ريال. اضغط على زر التأكيد لإرسال الطلب:",
+            reply_markup=price_confirm_keyboard(),
+        )
+        return
+
+    if text in ("تم الاستلام", "استلمت"):
+        active_order = find_active_delivery_for_customer(chat_id)
+        if active_order:
+            active_order["customer_received"] = True
+            sync_order_completion(active_order)
+            if active_order["status"] != "تم الاستلام":
+                send_message(
+                    chat_id,
+                    f"تم تسجيل تأكيد استلامك للطلب #{active_order['id']}، وبانتظار تأكيد التسليم من المندوب ليظهر في المجموعة.",
+                )
             return
 
-        order["status"] = "ACCEPTED"
-        order["driver_name"] = driver_name
+    send_message(
+        chat_id,
+        "اضغط على (طلب جديد) للبدء.",
+        reply_markup=main_menu_keyboard(),
+    )
 
-        if order.get("group_msg_id"):
-            edit_msg(
-                GROUP_CHAT_ID,
-                order["group_msg_id"],
-                f"🚚 *طلب قيد التوصيل — فزّاع*\n━━━━━━━━━━━━━━\n"
-                f"• *رقم الطلب:* `{order_id}`\n"
-                f"• *الطلب:* {order['item']}\n"
-                f"• *النطاق:* {order['zone']}\n"
-                f"• *الموصل:* {driver_name}\n"
-                f"• *الحالة:* قيد التوصيل 🟡",
-                {"inline_keyboard": [[{"text": "✔️ تم تسليم الطلب", "callback_data": f"DELIVERED:{order_id}"}]]},
-            )
 
-        dm = send_msg(
-            driver_id,
-            f"تم إسناد الطلب لك ✅\n• *رقم الطلب:* `{order_id}`\n• *الطلب:* {order['item']}\n"
-            f"• *النطاق:* {order['zone']}\n• *الموقع:* {order['location_url']}\n• *الجوال:* {order['phone']}",
+def handle_callback(callback):
+    cb_id = callback.get("id")
+    data = callback.get("data") or ""
+    from_user = callback.get("from", {})
+    msg = callback.get("message", {})
+    group_chat_id = msg.get("chat", {}).get("id")
+    group_msg_id = msg.get("message_id")
+
+    if ":" not in data:
+        answer_callback(cb_id)
+        return
+
+    action, order_id = data.split(":", 1)
+    order = ORDERS.get(order_id)
+    if not order:
+        answer_callback(cb_id, "الطلب غير متوفر", show_alert=True)
+        return
+
+    courier_name = from_user.get("first_name") or "مندوب"
+    if from_user.get("username"):
+        courier_name = f"{courier_name} (@{from_user['username']})"
+
+    if action == "accept":
+        if order["status"] != "بانتظار مندوب":
+            answer_callback(cb_id, "تم قبول هذا الطلب مسبقًا", show_alert=True)
+            return
+
+        order["status"] = "جاري التوصيل"
+        order["courier_name"] = courier_name
+
+        edit_message(
+            group_chat_id,
+            group_msg_id,
+            build_group_order_text(order),
+            reply_markup=build_group_keyboard(order),
         )
-        send_msg(
+        send_message(
             order["customer_chat_id"],
-            f"أبشر! تم قبول طلبك `{order_id}` بواسطة *{driver_name}* وهو في طريقه إليك 🚚",
+            f"تم قبول طلبك #{order_id} بواسطة المندوب {courier_name} وجاري التوصيل.\nعند وصول الطلب، أرسل (تم الاستلام) أو اضغط الزر أدناه:",
+            reply_markup=customer_receive_keyboard(order_id),
         )
-        answer_cb(cb["id"], "تم قبول الطلب." if dm.get("ok") else "افتح محادثة البوت واضغط /start لتصلك التفاصيل.", not dm.get("ok"))
+        answer_callback(cb_id, "تم قبول الطلب")
+        return
 
-    elif data.startswith("DELIVERED:"):
-        order_id = data.split(":", 1)[1]
-        order = ORDERS.get(order_id)
-        if not order:
-            answer_cb(cb["id"], "الطلب غير موجود.", True)
+    if action == "deliver":
+        if order["status"] == "تم الاستلام":
+            answer_callback(cb_id, "تم تأكيد الاستلام مسبقًا", show_alert=True)
             return
 
-        order["status"] = "DELIVERED"
-        if order.get("group_msg_id"):
-            edit_msg(
-                GROUP_CHAT_ID,
-                order["group_msg_id"],
-                f"✅ *تم تسليم الطلب — فزّاع*\n━━━━━━━━━━━━━━\n"
-                f"• *رقم الطلب:* `{order_id}`\n"
-                f"• *الطلب:* {order['item']}\n"
-                f"• *النطاق:* {order['zone']}\n"
-                f"• *الموصل:* {order['driver_name'] or driver_name}\n"
-                f"• *الحالة:* مكتمل ومسلّم ⚫",
+        order["courier_delivered"] = True
+        sync_order_completion(order)
+
+        if order["status"] == "تم الاستلام":
+            answer_callback(cb_id, "تم اعتماد حالة: تم الاستلام")
+        else:
+            answer_callback(
+                cb_id,
+                "تم تسجيل تسليمك، ولن يظهر «تم الاستلام» في الجروب حتى يؤكد العميل الاستلام أيضًا",
+                show_alert=True,
             )
-        send_msg(order["customer_chat_id"], f"تم تسليم طلبك `{order_id}` بنجاح ✅")
-        answer_cb(cb["id"], "تم تحديث الحالة إلى مسلّم.", False)
+        return
+
+    if action == "cust_recv":
+        if order["status"] == "تم الاستلام":
+            answer_callback(cb_id, "تم تأكيد الاستلام مسبقًا")
+            return
+
+        order["customer_received"] = True
+        sync_order_completion(order)
+        if order["status"] == "تم الاستلام":
+            answer_callback(cb_id, "تم تأكيد الاستلام للطلب")
+        else:
+            answer_callback(
+                cb_id,
+                "تم تسجيل تأكيدك، وبانتظار تأكيد التسليم من المندوب",
+                show_alert=True,
+            )
+        return
+
+    answer_callback(cb_id)
 
 
-def run_polling():
+def poll_updates():
     offset = None
     while True:
-        params = {"timeout": 25}
+        params = {"timeout": 30, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             params["offset"] = offset
         try:
-            resp = requests.get(f"{API_URL}/getUpdates", params=params, timeout=30).json()
-            if resp.get("ok"):
-                for upd in resp.get("result", []):
+            resp = requests.get(f"{API_URL}/getUpdates", params=params, timeout=40)
+            data = resp.json()
+            if data.get("ok"):
+                for upd in data.get("result", []):
                     offset = upd["update_id"] + 1
                     if "message" in upd:
                         handle_message(upd["message"])
                     elif "callback_query" in upd:
                         handle_callback(upd["callback_query"])
-        except Exception:
+        except Exception as e:
+            print(f"[POLL ERROR] {e}")
             time.sleep(3)
 
 
 if __name__ == "__main__":
-    threading.Thread(target=start_health_server, daemon=True).start()
-    run_polling()
+    start_health_server()
+    poll_updates()
