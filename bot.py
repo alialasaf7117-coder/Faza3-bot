@@ -11,6 +11,9 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع_توكن_البوت_هنا")
 GROUP_CHAT_ID = int(os.environ.get("GROUP_CHAT_ID", "-1005714532889"))
 PORT = int(os.environ.get("PORT", "10000"))
 
+# بادئة الرقم المرجعي الخاص لكل طلب (مثال: FZ-101)
+ORDER_REF_PREFIX = "FZ"
+
 # مركز النطاق الجغرافي ونصف القطر بالمتر (10 كم = 10000 م)
 CENTER_LAT = 17.6458579
 CENTER_LNG = 44.5116894
@@ -83,15 +86,6 @@ def normalize_digits(text):
 def is_valid_phone(phone_text):
     cleaned = re.sub(r"[\s\-\+\(\)]", "", normalize_digits(phone_text))
     return cleaned.isdigit() and 7 <= len(cleaned) <= 15
-
-
-def format_price(price_raw):
-    cleaned = normalize_digits(price_raw)
-    if not cleaned:
-        return None
-    if not re.search(r"[0-9]", cleaned):
-        return None
-    return cleaned
 
 
 def extract_coords_from_text(text):
@@ -254,22 +248,21 @@ def handle_location_step(chat_id, message):
 def build_group_order_text(order):
     courier_line = ""
     if order.get("courier_name"):
-        courier_line = f"\nالمندوب: {order['courier_name']}"
+        courier_line = f"\nالمُوصِّل: {order['courier_name']}"
 
     confirmations_line = ""
     if order["status"] in ("جاري التوصيل", "تم الاستلام"):
         c_mark = "✅" if order.get("courier_delivered") else "⏳"
         u_mark = "✅" if order.get("customer_received") else "⏳"
-        confirmations_line = f"\nتأكيد المندوب: {c_mark} | تأكيد المستهلك: {u_mark}"
+        confirmations_line = f"\nتأكيد المُوصِّل: {c_mark} | تأكيد المستهلك: {u_mark}"
 
     status_line = f"\nالحالة: {order['status']}"
     # لا يتم عرض الموقع أو رقم الجوال في رسالة المجموعة العامة حفاظًا على الخصوصية
     return (
-        f"📦 طلب جديد #{order['id']}\n"
+        f"📦 طلب جديد | مرجع: {order['ref_code']}\n"
         f"━━━━━━━━━━━━━━\n"
         f"المنطقة:\n{order['area']}\n\n"
-        f"الطلبات والمحل:\n{order['items']}\n\n"
-        f"السعر:\n{order['price']}"
+        f"الطلبات والمحل:\n{order['items']}"
         f"{courier_line}"
         f"{confirmations_line}"
         f"{status_line}"
@@ -288,13 +281,13 @@ def build_group_keyboard(order):
 
 def build_courier_private_text(order):
     return (
-        f"📋 بيانات المستهلك للطلب #{order['id']}\n"
+        f"📋 بيانات المستهلك للطلب | مرجع: {order['ref_code']}\n"
         f"━━━━━━━━━━━━━━\n"
         f"المنطقة: {order['area']}\n"
         f"الطلبات والمحل: {order['items']}\n"
-        f"السعر: {order['price']}\n"
         f"رقم التواصل: {order['phone']}\n"
-        f"الموقع: {order['location_link']}"
+        f"الموقع: {order['location_link']}\n"
+        f"ملاحظة: يتم الاتفاق على السعر بينك وبين المستهلك."
     )
 
 
@@ -304,13 +297,13 @@ def sync_order_completion(order):
             order["status"] = "تم الاستلام"
             send_message(
                 order["customer_chat_id"],
-                f"تم الاستلام لطلبك #{order['id']}، شكرًا لتعاملك معنا.",
+                f"تم الاستلام لطلبك (مرجع {order['ref_code']})، شكرًا لتعاملك معنا.",
                 reply_markup=main_menu_keyboard(),
             )
             if order.get("courier_user_id"):
                 send_message(
                     order["courier_user_id"],
-                    f"تم تأكيد استلام الطلب #{order['id']} وإتمامه بنجاح.",
+                    f"تم تأكيد استلام الطلب (مرجع {order['ref_code']}) وإتمامه بنجاح.",
                 )
 
     if order.get("group_message_id"):
@@ -333,12 +326,13 @@ def find_active_delivery_for_customer(chat_id):
     return None
 
 
-def finalize_order(chat_id, user, price_clean):
+def finalize_order(chat_id, user, phone_clean):
     global ORDER_COUNTER
     draft = USER_DRAFTS.get(chat_id, {})
 
     ORDER_COUNTER += 1
     order_id = str(ORDER_COUNTER)
+    ref_code = f"{ORDER_REF_PREFIX}-{order_id}"
 
     customer_name = user.get("first_name") or "مستهلك"
     if user.get("username"):
@@ -346,13 +340,13 @@ def finalize_order(chat_id, user, price_clean):
 
     order = {
         "id": order_id,
+        "ref_code": ref_code,
         "customer_chat_id": chat_id,
         "customer_name": customer_name,
         "area": draft.get("area", ""),
         "items": draft.get("items", ""),
-        "price": price_clean,
         "location_link": draft.get("location_link", ""),
-        "phone": draft.get("phone", ""),
+        "phone": phone_clean,
         "status": "بانتظار مندوب",
         "courier_name": None,
         "courier_user_id": None,
@@ -380,7 +374,7 @@ def finalize_order(chat_id, user, price_clean):
 
     send_message(
         chat_id,
-        f"تم تسجيل طلبك #{order_id}، بيتواصل معك المندوب .. شكرا لك",
+        f"تم تسجيل طلبك برقم مرجعي ({ref_code})، بيتواصل معك المُوصِّل .. شكرا لك",
         reply_markup=main_menu_keyboard(),
     )
 
@@ -441,17 +435,7 @@ def handle_message(message):
         if not text or not is_valid_phone(text):
             send_message(chat_id, "لطفًا أدخل رقم جوال صحيح للتواصل (بدون تخطي):")
             return
-        USER_DRAFTS.setdefault(chat_id, {})["phone"] = normalize_digits(text)
-        USER_STATES[chat_id] = "WAITING_PRICE"
-        send_message(chat_id, "اكتب السعر لاهنت:", reply_markup=remove_keyboard())
-        return
-
-    if state == "WAITING_PRICE":
-        price_clean = format_price(text)
-        if not price_clean:
-            send_message(chat_id, "لطفًا اكتب السعر بالأرقام (مثال: 25 أو ٢٥):")
-            return
-        finalize_order(chat_id, user, price_clean)
+        finalize_order(chat_id, user, normalize_digits(text))
         return
 
     if text in ("تم الاستلام", "استلمت"):
@@ -462,7 +446,7 @@ def handle_message(message):
             if active_order["status"] != "تم الاستلام":
                 send_message(
                     chat_id,
-                    f"تم تسجيل تأكيد استلامك للطلب #{active_order['id']}، وبانتظار تأكيد التسليم من المندوب ليظهر في المجموعة.",
+                    f"تم تسجيل تأكيد استلامك للطلب (مرجع {active_order['ref_code']})، وبانتظار تأكيد التسليم من المُوصِّل ليظهر في المجموعة.",
                 )
             return
 
@@ -493,7 +477,8 @@ def handle_callback(callback):
         answer_callback(cb_id, "الطلب غير متوفر", show_alert=True)
         return
 
-    courier_name = from_user.get("first_name") or "مندوب"
+    ref_code = order["ref_code"]
+    courier_name = from_user.get("first_name") or "مُوصِّل"
     if from_user.get("username"):
         courier_name = f"{courier_name} (@{from_user['username']})"
 
@@ -530,7 +515,7 @@ def handle_callback(callback):
 
         send_message(
             order["customer_chat_id"],
-            f"تم قبول طلبك #{order_id} بواسطة المندوب {courier_name} وجاري التوصيل.\nعند وصول الطلب، أرسل (تم الاستلام) أو اضغط الزر أدناه:",
+            f"تم قبول طلبك (مرجع {ref_code}) بواسطة المُوصِّل {courier_name} وجاري التوصيل.\nعند وصول الطلب، أرسل (تم الاستلام) أو اضغط الزر أدناه:",
             reply_markup=customer_receive_keyboard(order_id),
         )
         answer_callback(cb_id, "تم قبول الطلب وتم إرسال بيانات المستهلك لك في الخاص")
@@ -543,7 +528,7 @@ def handle_callback(callback):
             return
 
         if order.get("courier_user_id") != courier_id:
-            answer_callback(cb_id, "فقط المندوب الذي قبل الطلب يمكنه إلغاؤه", show_alert=True)
+            answer_callback(cb_id, "فقط المُوصِّل الذي قبل الطلب يمكنه إلغاؤه", show_alert=True)
             return
 
         recent_cancels = get_recent_cancels(courier_id)
@@ -577,13 +562,13 @@ def handle_callback(callback):
             edit_message(
                 dm_chat_id,
                 dm_msg_id,
-                f"❌ تم إلغاء الطلب #{order_id} من قبلك.\nعدد الإلغاءات هذا الأسبوع: {used_count} من {MAX_WEEKLY_CANCELS} (المتبقي: {remaining_count}).",
+                f"❌ تم إلغاء الطلب (مرجع {ref_code}) من قبلك.\nعدد الإلغاءات هذا الأسبوع: {used_count} من {MAX_WEEKLY_CANCELS} (المتبقي: {remaining_count}).",
                 reply_markup={"inline_keyboard": []},
             )
 
         send_message(
             order["customer_chat_id"],
-            f"قام المندوب بإلغاء الطلب #{order_id}، وجارٍ البحث عن مندوب آخر.",
+            f"قام المُوصِّل بإلغاء الطلب (مرجع {ref_code})، وجارٍ البحث عن مُوصِّل آخر.",
         )
         answer_callback(
             cb_id,
@@ -622,7 +607,7 @@ def handle_callback(callback):
         else:
             answer_callback(
                 cb_id,
-                "تم تسجيل تأكيدك، وبانتظار تأكيد التسليم من المندوب",
+                "تم تسجيل تأكيدك، وبانتظار تأكيد التسليم من المُوصِّل",
                 show_alert=True,
             )
         return
