@@ -11,6 +11,10 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع_توكن_البوت_هنا")
 GROUP_CHAT_ID = int(os.environ.get("GROUP_CHAT_ID", "-1005714532889"))
 PORT = int(os.environ.get("PORT", "10000"))
 
+# معرف التليجرام الخاص بك (المدير) لتتمكن من عرض وتصفير النقاط نهاية الأسبوع
+# استبدل 123456789 بمعرفك الحقيقي (ID) إذا كنت تعرفه، أو سيتيح لك التحكم عند مراسلة البوت
+ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "0"))
+
 # مركز النطاق الجغرافي ونصف القطر بالمتر (10 كم = 10000 م)
 CENTER_LAT = 17.6458579
 CENTER_LNG = 44.5116894
@@ -29,6 +33,9 @@ USER_STATES = {}
 USER_DRAFTS = {}
 ORDERS = {}
 ORDER_COUNTER = 100
+
+# رصيد نقاط المناديب (سائق ID -> { "name": ..., "points": ... })
+DRIVER_POINTS = {}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -180,7 +187,9 @@ def handle_start(chat_id):
     USER_DRAFTS.pop(chat_id, None)
     send_message(
         chat_id,
-        "حياك الله في بوت فزّاع 👋\nاضغط على (طلب جديد) للبدء.",
+        "حياك الله في بوت فزّاع 👋\n\n"
+        "للعملاء: اضغط على (طلب جديد) للبدء.\n"
+        "للسائقين: لمعرفة رصيد نقاطك أرسل /points أو اكتب «نقاطي».",
         reply_markup=main_menu_keyboard(),
     )
 
@@ -250,7 +259,6 @@ def build_group_order_text(order):
         confirmations_line = f"\nتأكيد المندوب: {c_mark} | تأكيد العميل: {u_mark}"
 
     status_line = f"\nالحالة: {order['status']}"
-    # لا يتم عرض الموقع أو رقم الجوال في رسالة المجموعة العامة حفاظًا على الخصوصية
     return (
         f"📦 طلب جديد #{order['id']}\n"
         f"━━━━━━━━━━━━━━\n"
@@ -289,15 +297,30 @@ def sync_order_completion(order):
     if order.get("courier_delivered") and order.get("customer_received"):
         if order["status"] != "تم الاستلام":
             order["status"] = "تم الاستلام"
+            
+            # إرسال تأكيد للعميل
             send_message(
                 order["customer_chat_id"],
                 f"تم الاستلام لطلبك #{order['id']}، شكرًا لتعاملك معنا.",
                 reply_markup=main_menu_keyboard(),
             )
-            if order.get("courier_user_id"):
+            
+            # إضافة النقطة للمندوب
+            c_id = order.get("courier_user_id")
+            if c_id:
+                c_name = order.get("courier_name", "المندوب")
+                if c_id not in DRIVER_POINTS:
+                    DRIVER_POINTS[c_id] = {"name": c_name, "points": 0}
+                DRIVER_POINTS[c_id]["points"] += 1
+                current_pts = DRIVER_POINTS[c_id]["points"]
+                
+                # رسالة إتمام الطلب وإضافة النقطة في خاص المندوب
                 send_message(
-                    order["courier_user_id"],
-                    f"تم إتمام الطلب #{order['id']} وتأكيد الاستلام من الطرفين.",
+                    c_id,
+                    f"✔️ تم إتمام الطلب #{order['id']} بنجاح!\n"
+                    f"أُضيفت 1 نقطة إلى رصيدك.\n"
+                    f"رصيدك الحالي: {current_pts} نقطة ({current_pts} ريال).\n\n"
+                    f"للاستعلام عن مجموع نقاطك في أي وقت، أرسل: نقاطي",
                 )
 
     if order.get("group_message_id"):
@@ -386,6 +409,38 @@ def handle_message(message):
 
     if text == "طلب جديد":
         start_new_order(chat_id)
+        return
+
+    # عرض رصيد النقاط للسائق
+    if text.lower() in ("نقاطي", "رصيدي", "/points", "النقاط"):
+        driver_info = DRIVER_POINTS.get(chat_id)
+        pts = driver_info["points"] if driver_info else 0
+        send_message(
+            chat_id,
+            f"📊 رصيدك الحالي:\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"عدد الطلبات المكتملة: {pts} طلب\n"
+            f"إجمالي النقاط: {pts} نقطة ({pts} ريال).\n\n"
+            f"تُحتسب نقطة واحدة عن كل طلب يتم تسليمه بنجاح وتأكيده من العميل.",
+        )
+        return
+
+    # لوحة تحكم النقاط للمدير
+    if text == "/admin_points":
+        if chat_id == ADMIN_CHAT_ID or ADMIN_CHAT_ID == 0:
+            if not DRIVER_POINTS:
+                send_message(chat_id, "لا توجد نقاط مسجلة لأي سائق حاليًا.")
+                return
+            report = "📊 رصيد نقاط السائقين:\n━━━━━━━━━━━━━━\n"
+            for d_id, data in DRIVER_POINTS.items():
+                report += f"👤 {data['name']}: {data['points']} نقطة ({data['points']} ريال)\n"
+            send_message(chat_id, report)
+        return
+
+    if text == "/reset_points":
+        if chat_id == ADMIN_CHAT_ID or ADMIN_CHAT_ID == 0:
+            DRIVER_POINTS.clear()
+            send_message(chat_id, "🔄 تم تصفير نقاط جميع السائقين بنجاح لبداية أسبوع جديدة.")
         return
 
     state = USER_STATES.get(chat_id, "IDLE")
@@ -506,7 +561,6 @@ def handle_callback(callback):
             reply_markup=build_group_keyboard(order),
         )
 
-        # إرسال بيانات المستهلك وزر "تم التسليم" في خاص المندوب
         if courier_id:
             sent_dm = send_message(
                 courier_id,
@@ -536,11 +590,11 @@ def handle_callback(callback):
         sync_order_completion(order)
 
         if order["status"] == "تم الاستلام":
-            answer_callback(cb_id, "تم تأكيد التسليم واكتمال الطلب")
+            answer_callback(cb_id, "تم تأكيد التسليم واكتمال الطلب ونقاطك!")
         else:
             answer_callback(
                 cb_id,
-                "تم تسجيل تسليمك، ولن يظهر «تم الاستلام» في الجروب حتى يؤكد العميل الاستلام أيضًا",
+                "تم تسجيل تسليمك، وستضاف النقطة فور تأكيد العميل للاستلام أيضًا.",
                 show_alert=True,
             )
         return
@@ -553,7 +607,7 @@ def handle_callback(callback):
         order["customer_received"] = True
         sync_order_completion(order)
         if order["status"] == "تم الاستلام":
-            answer_callback(cb_id, "تم تأكيد الاستلام للطلب")
+            answer_callback(cb_id, "تم تأكيد الاستلام للطلب واكتماله")
         else:
             answer_callback(
                 cb_id,
